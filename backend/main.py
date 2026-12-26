@@ -9,7 +9,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from backend.database import DatabaseSettings
+from backend.session_api import router as session_router
 from backend.settings import ServerSettings
+from backend.transcript_watcher import watch_transcripts
 
 
 @asynccontextmanager
@@ -22,12 +24,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     app.state.database_engine = engine
     try:
-        yield
+        async with watch_transcripts(engine):
+            yield
     finally:
         await engine.dispose()
 
 
 app = FastAPI(title="whitebox", lifespan=lifespan)
+app.include_router(session_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[ServerSettings().frontend_origin],

@@ -5,8 +5,10 @@ requires-python = ">=3.13"
 dependencies = [
     "alembic>=1.20.1",
     "asyncpg>=0.32.0",
+    "backports-zstd>=1.9.0 ; python_full_version < '3.14'",
     "fastapi",
     "pydantic-settings",
     "sqlalchemy[asyncio]>=2.0.59,<2.1",
     "uvicorn",
+    "watchdog>=7.1.1",
 ]

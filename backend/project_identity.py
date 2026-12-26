@@ -1,0 +1,56 @@
+import ntpath
+import os
+import posixpath
+from dataclasses import dataclass, field
+from string import ascii_letters
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectIdentity:
+    normalized_cwd: str
+    display_name: str = field(compare=False)
+
+
+def _windows_path(cwd: str) -> str | None:
+    path = cwd.replace("/", "\\")
+    if path.lower().startswith("\\\\?\\unc\\"):
+        path = "\\\\" + path[8:]
+    elif path.startswith("\\\\?\\"):
+        path = path[4:]
+        if path.startswith("\\"):
+            return None
+    elif path.startswith("\\\\.\\"):
+        return None
+
+    drive, _ = ntpath.splitdrive(path)
+    if drive.startswith("\\\\"):
+        server, _, share = drive[2:].partition("\\")
+        if not server or not share or server in (".", "..", "?") or share in (".", ".."):
+            return None
+    elif len(drive) != 2 or drive[0] not in ascii_letters or drive[1] != ":":
+        return None
+    if not ntpath.isabs(path):
+        return None
+
+    normalized = ntpath.normpath(path)
+    if drive.startswith("\\\\") and normalized.rstrip("\\") == drive:
+        return drive + "\\"
+    return normalized
+
+
+def identify_project(initial_cwd: str | None) -> ProjectIdentity | None:
+    """Adapter'ın doğruladığı başlangıç klasöründen proje kimliğini üretir."""
+    if not initial_cwd or "\0" in initial_cwd:
+        return None
+
+    if os.name == "nt":
+        path = _windows_path(initial_cwd)
+        if path is None:
+            return None
+        name = ntpath.basename(path) or ntpath.splitdrive(path)[0].rsplit("\\", 1)[-1]
+        return ProjectIdentity(ntpath.normcase(path), name)
+
+    if not posixpath.isabs(initial_cwd):
+        return None
+    path = posixpath.normpath(initial_cwd)
+    return ProjectIdentity(path, posixpath.basename(path) or path)
