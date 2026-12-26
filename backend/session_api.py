@@ -1,11 +1,15 @@
+import asyncio
+import logging
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated
 
 from asyncpg import PostgresError
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import Select, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -13,7 +17,12 @@ from backend.models import Event, Project, Prompt, Session
 from backend.providers.adapter import EventDetails, EventKind, PromptLink, Provider, ResultStatus
 
 _MAX_ID = 2**63 - 1
+_POLL_SECONDS = 0.25
+_BATCH_SIZE = 100
+_HEARTBEAT_SECONDS = 10
+_LOGGER = logging.getLogger(__name__)
 SessionId = Annotated[int, Path(ge=1, le=_MAX_ID)]
+PromptFilter = Annotated[int | None, Query(ge=1, le=_MAX_ID)]
 
 router = APIRouter(prefix="/sessions", tags=["Oturumlar"])
 
@@ -66,6 +75,25 @@ async def _require_session(connection: AsyncConnection, session_id: int) -> None
         raise HTTPException(status_code=404, detail="Oturum bulunamadı.")
 
 
+async def _require_event_scope(
+    connection: AsyncConnection, session_id: int, prompt_id: int | None
+) -> None:
+    await _require_session(connection, session_id)
+    if prompt_id is not None:
+        prompt = await connection.scalar(
+            select(Prompt.id).where(Prompt.session_id == session_id, Prompt.id == prompt_id)
+        )
+        if prompt is None:
+            raise HTTPException(status_code=404, detail="Bu oturumda prompt bulunamadı.")
+
+
+def _scoped_events(statement: Select, session_id: int, prompt_id: int | None) -> Select:
+    statement = statement.where(Event.session_id == session_id)
+    if prompt_id is not None:
+        statement = statement.where(Event.prompt_id == prompt_id)
+    return statement
+
+
 @router.get("")
 async def list_sessions(connection: DatabaseConnection) -> list[SessionSummary]:
     rows = await connection.execute(
@@ -97,18 +125,85 @@ async def list_prompts(session_id: SessionId, connection: DatabaseConnection) ->
 async def list_events(
     session_id: SessionId,
     connection: DatabaseConnection,
-    prompt_id: Annotated[int | None, Query(ge=1, le=_MAX_ID)] = None,
+    prompt_id: PromptFilter = None,
 ) -> list[SessionEvent]:
-    await _require_session(connection, session_id)
-    statement = select(Event.__table__).where(Event.session_id == session_id)
-    if prompt_id is not None:
-        prompt = await connection.scalar(
-            select(Prompt.id).where(Prompt.session_id == session_id, Prompt.id == prompt_id)
-        )
-        if prompt is None:
-            raise HTTPException(status_code=404, detail="Bu oturumda prompt bulunamadı.")
-        statement = statement.where(Event.prompt_id == prompt_id)
+    await _require_event_scope(connection, session_id, prompt_id)
+    statement = _scoped_events(select(Event.__table__), session_id, prompt_id)
     rows = await connection.execute(statement.order_by(
         Event.source_stream, Event.source_position, Event.source_item_index, Event.source_event_index, Event.id,
     ))
     return [SessionEvent(**row) for row in rows.mappings()]
+
+
+@dataclass(frozen=True, slots=True)
+class _EventSubscription:
+    session_id: int
+    prompt_id: int | None
+    after_id: int
+
+
+async def _open_event_subscription(
+    session_id: SessionId,
+    connection: Annotated[AsyncConnection, Depends(_connection, scope="function")],
+    prompt_id: PromptFilter = None,
+    after_id: Annotated[int | None, Query(ge=0, le=_MAX_ID)] = None,
+) -> _EventSubscription:
+    await _require_event_scope(connection, session_id, prompt_id)
+    if after_id is None:
+        last_event = _scoped_events(select(func.max(Event.id)), session_id, prompt_id)
+        after_id = (await connection.scalar(last_event)) or 0
+    return _EventSubscription(session_id, prompt_id, after_id)
+
+
+async def _event_stream(engine: AsyncEngine, subscription: _EventSubscription) -> AsyncIterator[str]:
+    cursor = subscription.after_id
+    statement = _scoped_events(select(Event.__table__), subscription.session_id, subscription.prompt_id)
+    statement = statement.order_by(Event.id).limit(_BATCH_SIZE)
+    database_unavailable = False
+    loop = asyncio.get_running_loop()
+    heartbeat_at = loop.time() + _HEARTBEAT_SECONDS
+    yield ": connected\n\n"
+
+    while True:
+        delay = _POLL_SECONDS
+        try:
+            async with engine.connect() as connection:
+                result = await connection.execute(statement.where(Event.id > cursor))
+                rows = result.mappings().all()
+        except (OSError, PostgresError, SQLAlchemyError):
+            if not database_unavailable:
+                _LOGGER.warning("Canlı olaylar veritabanından okunamadı.")
+                database_unavailable = True
+            rows = ()
+            delay = 1
+        else:
+            database_unavailable = False
+
+        for row in rows:
+            event = SessionEvent(**row)
+            cursor = event.id
+            yield f"id: {cursor}\nevent: session_event\ndata: {event.model_dump_json()}\n\n"
+
+        now = loop.time()
+        if now >= heartbeat_at:
+            yield ": keepalive\n\n"
+            heartbeat_at = now + _HEARTBEAT_SECONDS
+        if len(rows) < _BATCH_SIZE:
+            await asyncio.sleep(delay)
+
+
+@router.get(
+    "/{session_id}/events/stream",
+    response_class=StreamingResponse,
+    responses={200: {"content": {"text/event-stream": {}}}},
+)
+async def stream_events(
+    request: Request,
+    subscription: Annotated[_EventSubscription, Depends(_open_event_subscription)],
+) -> StreamingResponse:
+    engine: AsyncEngine = request.app.state.database_engine
+    return StreamingResponse(
+        _event_stream(engine, subscription),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
