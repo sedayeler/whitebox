@@ -9,6 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from backend.database import DatabaseSettings
+from backend.history_import import HistoryImportProgress, import_recent_history
 from backend.session_api import router as session_router
 from backend.settings import ServerSettings
 from backend.transcript_watcher import watch_transcripts
@@ -24,8 +25,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     app.state.database_engine = engine
     try:
-        async with watch_transcripts(engine):
-            yield
+        async with watch_transcripts(engine) as watcher:
+            async with import_recent_history(engine, watcher.history_slot) as progress:
+                app.state.history_import_progress = progress
+                yield
     finally:
         await engine.dispose()
 
@@ -42,6 +45,11 @@ app.add_middleware(
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/history/import")
+async def history_import_progress(request: Request) -> HistoryImportProgress:
+    return request.app.state.history_import_progress
 
 
 @app.get("/health/db")

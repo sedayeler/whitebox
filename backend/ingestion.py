@@ -1,9 +1,9 @@
 import json
 import os
-from collections.abc import Generator
-from contextlib import closing, contextmanager
+from collections.abc import Callable, Generator
+from contextlib import AbstractAsyncContextManager, closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
-from itertools import islice
+from itertools import batched, islice
 from typing import BinaryIO
 
 from asyncpg import PostgresError
@@ -238,36 +238,56 @@ class _TranscriptWriter:
 
 
 async def ingest_transcript(
-    engine: AsyncEngine, transcript: Transcript, *, max_records: int | None = None
+    engine: AsyncEngine,
+    transcript: Transcript,
+    *,
+    max_records: int | None = None,
+    selected_sessions: frozenset[SessionReference] | None = None,
+    batch_size: int | None = None,
+    batch_slot: Callable[[], AbstractAsyncContextManager[None]] = nullcontext,
 ) -> IngestionResult:
     """Bağlamı yeniden kurar ve checkpoint'ten itibaren yeni kayıtları aktarır."""
     adapter: ProviderAdapter = CodexAdapter() if transcript.provider == "codex" else ClaudeAdapter()
     records_read = 0
     next_position = 0
-    checkpoints: dict[SessionReference, int] = {}
+    metadata: dict[SessionReference, NormalizedSession] = {}
+    prompts_processed = events_inserted = 0
     source_stream = transcript.source_stream
     try:
         with closing(read_source_records(transcript)) as records:
-            async with engine.begin() as connection:
-                writer = _TranscriptWriter(connection)
-                for record in islice(records, max_records):
-                    records_read += 1
-                    position = record.source.source_position
-                    next_position = position + 1
-                    for output in adapter.normalize(record):
-                        session = output.session
-                        if session not in checkpoints:
-                            if not isinstance(output, NormalizedSession):
-                                raise IngestionError("Ortak kayıt için oturum bilgisi bulunamadı.")
-                            await writer.write(output)
-                            checkpoints[session] = await writer.read_checkpoint(session, source_stream)
-                        elif position >= checkpoints[session]:
-                            await writer.write(output)
-                for session, checkpoint in checkpoints.items():
-                    if next_position > checkpoint:
-                        await writer.advance_checkpoint(session, source_stream, next_position)
+            limited = islice(records, max_records)
+            batches = (limited,) if batch_size is None else batched(limited, batch_size)
+            for batch in batches:
+                async with batch_slot(), engine.begin() as connection:
+                    writer = _TranscriptWriter(connection)
+                    checkpoints: dict[SessionReference, int] = {}
+                    for session, saved in metadata.items():
+                        await writer.write(saved)
+                        checkpoints[session] = await writer.read_checkpoint(session, source_stream)
+                    for record in batch:
+                        records_read += 1
+                        position = record.source.source_position
+                        next_position = position + 1
+                        for output in adapter.normalize(record):
+                            session = output.session
+                            if selected_sessions is not None and session not in selected_sessions:
+                                continue
+                            if isinstance(output, NormalizedSession):
+                                metadata[session] = output
+                            if session not in checkpoints:
+                                if not isinstance(output, NormalizedSession):
+                                    raise IngestionError("Ortak kayıt için oturum bilgisi bulunamadı.")
+                                await writer.write(output)
+                                checkpoints[session] = await writer.read_checkpoint(session, source_stream)
+                            elif position >= checkpoints[session]:
+                                await writer.write(output)
+                    for session, checkpoint in checkpoints.items():
+                        if next_position > checkpoint:
+                            await writer.advance_checkpoint(session, source_stream, next_position)
+                    prompts_processed += writer.prompts_processed
+                    events_inserted += writer.events_inserted
     except (OSError, InterfaceError, OperationalError):
         raise IngestionUnavailable("Yerel kayıt dosyasına veya veritabanına erişilemedi.") from None
     except (PostgresError, SQLAlchemyError):
         raise IngestionError("Veri alımı PostgreSQL işlemi tamamlanamadı.") from None
-    return IngestionResult(records_read, len(writer.sessions), writer.prompts_processed, writer.events_inserted)
+    return IngestionResult(records_read, len(metadata), prompts_processed, events_inserted)

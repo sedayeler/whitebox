@@ -9,12 +9,12 @@ from asyncpg import PostgresError
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import Select, func, select
+from sqlalchemy import ColumnElement, Select, case, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from backend.models import Event, Project, Prompt, Session
-from backend.providers.adapter import EventDetails, EventKind, PromptLink, Provider, ResultStatus
+from backend.providers.adapter import EventDetails, EventKind, PromptLink, Provider, ResultStatus, WorkState
 
 _MAX_ID = 2**63 - 1
 _POLL_SECONDS = 0.25
@@ -33,12 +33,14 @@ class SessionSummary(BaseModel):
     project_id: int | None
     project_name: str | None
     parent_session_id: int | None
+    state: WorkState
 
 
 class PromptSummary(BaseModel):
     id: int
     session_id: int
     text: str | None
+    state: WorkState
 
 
 class SessionEvent(BaseModel):
@@ -94,8 +96,40 @@ def _scoped_events(statement: Select, session_id: int, prompt_id: int | None) ->
     return statement
 
 
+def _prompt_state() -> ColumnElement[str]:
+    state = Event.details["state"].as_string()
+    latest = (
+        select(case((state.in_(("running", "waiting", "completed")), state), else_="unknown"))
+        .where(
+            Event.session_id == Prompt.session_id,
+            Event.prompt_id == Prompt.id,
+            Event.source_stream == Prompt.source_stream,
+            Event.kind == "prompt_state_changed",
+        )
+        .order_by(Event.source_position.desc(), Event.source_item_index.desc(), Event.source_event_index.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    return func.coalesce(latest, "unknown")
+
+
 @router.get("")
 async def list_sessions(connection: DatabaseConnection) -> list[SessionSummary]:
+    prompt_states = select(Prompt.session_id, _prompt_state().label("state")).subquery()
+    state = prompt_states.c.state
+    session_states = (
+        select(
+            prompt_states.c.session_id,
+            case(
+                (func.bool_or(state == "running"), "running"),
+                (func.bool_or(state == "waiting"), "waiting"),
+                (func.bool_and(state == "completed"), "completed"),
+                else_="unknown",
+            ).label("state"),
+        )
+        .group_by(prompt_states.c.session_id)
+        .subquery()
+    )
     rows = await connection.execute(
         select(
             Session.id,
@@ -103,8 +137,10 @@ async def list_sessions(connection: DatabaseConnection) -> list[SessionSummary]:
             Session.project_id,
             Project.display_name.label("project_name"),
             Session.parent_session_id,
+            func.coalesce(session_states.c.state, "unknown").label("state"),
         )
         .outerjoin(Project, Session.project_id == Project.id)
+        .outerjoin(session_states, Session.id == session_states.c.session_id)
         .order_by(Session.id.desc())
     )
     return [SessionSummary(**row) for row in rows.mappings()]
@@ -114,7 +150,7 @@ async def list_sessions(connection: DatabaseConnection) -> list[SessionSummary]:
 async def list_prompts(session_id: SessionId, connection: DatabaseConnection) -> list[PromptSummary]:
     await _require_session(connection, session_id)
     rows = await connection.execute(
-        select(Prompt.id, Prompt.session_id, Prompt.text)
+        select(Prompt.id, Prompt.session_id, Prompt.text, _prompt_state().label("state"))
         .where(Prompt.session_id == session_id)
         .order_by(Prompt.source_stream, Prompt.source_position, Prompt.source_item_index, Prompt.id)
     )

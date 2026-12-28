@@ -140,3 +140,10 @@ class IngestionCheckpoint(Base):
     session_id: Mapped[int] = mapped_column(ForeignKey("sessions.id"), primary_key=True)
     source_stream: Mapped[str] = mapped_column(Text, primary_key=True)
     next_position: Mapped[int] = mapped_column(BigInteger, server_default=sql_text("0"))
+
+
+class InitialHistoryImport(Base):
+    __tablename__ = "initial_history_import"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    imported_sessions: Mapped[int]

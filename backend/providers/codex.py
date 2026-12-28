@@ -58,6 +58,7 @@ class _Call:
 class _Stream:
     session: SessionReference
     active_turns: set[str] = field(default_factory=set)
+    started_turns: set[str] = field(default_factory=set)
     prompts: dict[str, SourcePosition | None] = field(default_factory=dict)
     calls: dict[tuple[str, str], _Call] = field(default_factory=dict)
 
@@ -136,21 +137,33 @@ class CodexAdapter(ProviderAdapter):
         if thread_id is not None and thread_id != stream.session.provider_session_id:
             return ()
         turn_id = _string(payload.get("turn_id"))
+        prompt = stream.prompts.get(turn_id) if turn_id else None
 
         if event_type == "task_started":
             if turn_id is not None:
                 stream.active_turns.add(turn_id)
+                stream.started_turns.add(turn_id)
+            if prompt is not None:
+                return (source.event("prompt_state_changed", prompt, details=EventDetails(state="running")),)
             return ()
 
-        prompt = stream.prompts.get(turn_id) if turn_id else None
         if event_type in ("task_complete", "turn_aborted"):
             if turn_id is not None:
                 stream.active_turns.discard(turn_id)
+                stream.started_turns.discard(turn_id)
             elif event_type == "turn_aborted":
+                affected = [stream.prompts.get(turn) for turn in sorted(stream.active_turns)]
                 stream.active_turns.clear()
-            if event_type == "task_complete" and prompt is not None:
+                stream.started_turns.clear()
+                return tuple(
+                    source.event("prompt_state_changed", candidate, details=EventDetails(state="unknown"), index=index)
+                    for index, candidate in enumerate(affected)
+                    if candidate is not None
+                )
+            if prompt is not None:
                 return (source.event(
-                    "prompt_state_changed", prompt, details=EventDetails(state="completed"),
+                    "prompt_state_changed", prompt,
+                    details=EventDetails(state="completed" if event_type == "task_complete" else "unknown"),
                 ),)
             return ()
 
@@ -159,13 +172,23 @@ class CodexAdapter(ProviderAdapter):
         item = _object(payload.get("item"))
         match item.get("type"):
             case "UserMessage":
+                state_events = ()
                 if turn_id is not None:
+                    if prompt is not None:
+                        state_events = (source.event(
+                            "prompt_state_changed", prompt, details=EventDetails(state="unknown"), index=1,
+                        ),)
+                    elif turn_id not in stream.prompts and turn_id in stream.started_turns:
+                        state_events = (source.event(
+                            "prompt_state_changed", source.position, details=EventDetails(state="running"), index=1,
+                        ),)
                     stream.active_turns.add(turn_id)
                     stream.prompts[turn_id] = None if turn_id in stream.prompts else source.position
                 text = _message_text(item.get("content"), "text")
                 return (
                     NormalizedPrompt(stream.session, source.position, text),
                     source.event("prompt_started", source.position),
+                    *state_events,
                 )
             case "AgentMessage":
                 text = _message_text(item.get("content"), "Text")

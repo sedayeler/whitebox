@@ -14,6 +14,7 @@ type EventKind = Literal[
 ]
 type PromptLink = Literal["linked", "unknown", "session"]
 type ResultStatus = Literal["succeeded", "failed", "unknown"]
+type WorkState = Literal["running", "waiting", "completed", "unknown"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +61,7 @@ class EventDetails:
     exit_code: int | None = None
     file_path: str | None = None
     operation: Literal["read", "create", "edit", "delete"] | None = None
-    state: Literal["running", "waiting", "completed", "unknown"] | None = None
+    state: WorkState | None = None
 
 
 @dataclass(frozen=True, slots=True)

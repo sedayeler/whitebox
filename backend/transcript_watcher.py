@@ -47,6 +47,9 @@ class _TranscriptWatcher:
         self.retries: dict[Transcript, asyncio.TimerHandle] = {}
         self.reported_retries: set[Transcript] = set()
         self.wake = asyncio.Event()
+        self.live_idle = asyncio.Event()
+        self.live_idle.set()
+        self.write_lock = asyncio.Lock()
         self.closing = False
 
     def refresh_roots(self) -> None:
@@ -113,7 +116,17 @@ class _TranscriptWatcher:
         if retry is not None:
             retry.cancel()
         self.pending[transcript] = root
+        self.live_idle.clear()
         self.wake.set()
+
+    @asynccontextmanager
+    async def history_slot(self) -> AsyncIterator[None]:
+        while True:
+            await self.live_idle.wait()
+            async with self.write_lock:
+                if self.live_idle.is_set():
+                    yield
+                    return
 
     async def _process(self, transcript: Transcript, root: TranscriptRoot) -> None:
         try:
@@ -149,7 +162,10 @@ class _TranscriptWatcher:
             self.wake.clear()
             batch, self.pending = self.pending, {}
             for transcript, root in batch.items():
-                await self._process(transcript, root)
+                async with self.write_lock:
+                    await self._process(transcript, root)
+            if not self.pending:
+                self.live_idle.set()
 
     async def stop(self) -> None:
         self.closing = True
@@ -161,7 +177,7 @@ class _TranscriptWatcher:
 
 
 @asynccontextmanager
-async def watch_transcripts(engine: AsyncEngine) -> AsyncIterator[None]:
+async def watch_transcripts(engine: AsyncEngine) -> AsyncIterator[_TranscriptWatcher]:
     """Backend çalışırken sağlayıcı kayıtlarındaki değişiklikleri işler."""
     watcher = _TranscriptWatcher(engine)
     watcher.observer.start()
@@ -169,7 +185,7 @@ async def watch_transcripts(engine: AsyncEngine) -> AsyncIterator[None]:
     try:
         watcher.refresh_roots()
         worker = asyncio.create_task(watcher.run())
-        yield
+        yield watcher
     finally:
         await watcher.stop()
         if worker is not None:
