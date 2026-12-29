@@ -54,3 +54,31 @@ def identify_project(initial_cwd: str | None) -> ProjectIdentity | None:
         return None
     path = posixpath.normpath(initial_cwd)
     return ProjectIdentity(path, posixpath.basename(path) or path)
+
+
+def identify_file(file_path: str | None, cwd: str | None) -> str | None:
+    """Dosya yolu ve varsa olayın çalışma klasöründen tam yol kimliğini üretir."""
+    if not file_path or not file_path.strip() or "\0" in file_path:
+        return None
+
+    path_rules = ntpath if os.name == "nt" else posixpath
+    if path_rules.basename(file_path) in ("", ".", ".."):
+        return None
+
+    identity = identify_project(file_path)
+    if identity is None:
+        if path_rules.isabs(file_path):
+            return None
+        if os.name == "nt" and (ntpath.splitdrive(file_path)[0] or file_path.startswith(("\\", "/"))):
+            return None
+        directory = identify_project(cwd)
+        if directory is None:
+            return None
+        identity = identify_project(path_rules.join(directory.normalized_cwd, file_path))
+        if identity is None:
+            return None
+
+    path = identity.normalized_cwd
+    if os.name == "nt" and ntpath.isreserved(ntpath.splitdrive(path)[1]):
+        return None
+    return path

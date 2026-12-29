@@ -62,6 +62,7 @@ class EventDetails:
     file_path: str | None = None
     operation: Literal["read", "create", "edit", "delete"] | None = None
     state: WorkState | None = None
+    call_source: SourcePosition | None = None
 
 
 @dataclass(frozen=True, slots=True)

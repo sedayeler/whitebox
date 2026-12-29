@@ -51,7 +51,9 @@ def _status(value: object) -> ResultStatus:
 @dataclass(slots=True)
 class _Call:
     prompt: SourcePosition | None
+    source: SourcePosition
     status: ResultStatus = "unknown"
+    result_seen: bool = False
 
 
 @dataclass(slots=True)
@@ -60,7 +62,8 @@ class _Stream:
     active_turns: set[str] = field(default_factory=set)
     started_turns: set[str] = field(default_factory=set)
     prompts: dict[str, SourcePosition | None] = field(default_factory=dict)
-    calls: dict[tuple[str, str], _Call] = field(default_factory=dict)
+    turn_cwds: dict[str, str] = field(default_factory=dict)
+    calls: dict[tuple[str, str], _Call | None] = field(default_factory=dict)
 
     def implicit_prompt(self) -> SourcePosition | None:
         if len(self.active_turns) == 1:
@@ -101,6 +104,11 @@ class CodexAdapter(ProviderAdapter):
             return self._response_item(stream, source, payload)
         if row_type == "event_msg":
             return self._event_message(stream, source, payload)
+        if row_type == "turn_context":
+            turn_id = _string(payload.get("turn_id"))
+            cwd = _string(payload.get("cwd"))
+            if turn_id is not None and cwd is not None:
+                stream.turn_cwds[turn_id] = cwd
         return ()
 
     def _response_item(
@@ -114,7 +122,8 @@ class CodexAdapter(ProviderAdapter):
             turn_id = _string(payload.get("turn_id"))
             prompt = stream.prompts.get(turn_id) if turn_id else stream.implicit_prompt()
             if call_id is not None:
-                stream.calls[item_type, call_id] = _Call(prompt)
+                key = (item_type, call_id)
+                stream.calls[key] = _Call(prompt, source.position) if key not in stream.calls else None
             return (source.event(
                 "tool_call", prompt, call_ref=call_id,
                 details=EventDetails(tool_name=_string(payload.get("name"))),
@@ -124,9 +133,12 @@ class CodexAdapter(ProviderAdapter):
         if family is None:
             return ()
         call = stream.calls.get((family, call_id)) if call_id is not None else None
+        if call is not None:
+            call.result_seen = True
         return (source.event(
             "tool_result", call.prompt if call else None, call_ref=call_id,
             status=call.status if call else "unknown",
+            details=EventDetails(call_source=call.source if call else None),
         ),)
 
     def _event_message(
@@ -203,7 +215,8 @@ class CodexAdapter(ProviderAdapter):
             case "CommandExecution":
                 return self._command_result(source, prompt, item)
             case "FileChange":
-                return self._file_changes(source, prompt, item)
+                cwd = stream.turn_cwds.get(turn_id) if turn_id is not None else None
+                return self._file_changes(source, prompt, item, cwd)
             case "McpToolCall":
                 status = _status(item.get("status"))
                 error = _object(item.get("result")).get("isError")
@@ -214,7 +227,13 @@ class CodexAdapter(ProviderAdapter):
                 item_id = _string(item.get("id"))
                 call = stream.calls.get(("function_call", item_id)) if item_id else None
                 if call is not None:
-                    call.status = status
+                    if status != "unknown" and status != call.status:
+                        call.status = status
+                        if call.result_seen:
+                            return (source.event(
+                                "tool_result", call.prompt, call_ref=item_id, status=status,
+                                details=EventDetails(call_source=call.source),
+                            ),)
                     return ()
                 return (source.event(
                     "tool_result", prompt, status=status,
@@ -251,7 +270,7 @@ class CodexAdapter(ProviderAdapter):
         return tuple(events)
 
     def _file_changes(
-        self, source: EventSource, prompt: SourcePosition | None, item: Mapping[str, object]
+        self, source: EventSource, prompt: SourcePosition | None, item: Mapping[str, object], cwd: str | None
     ) -> tuple[NormalizedEvent, ...]:
         status = _status(item.get("status"))
         events = []
@@ -261,6 +280,10 @@ class CodexAdapter(ProviderAdapter):
             if path and operation is not None:
                 events.append(source.event(
                     "file_activity", prompt, status=status, index=index,
-                    details=EventDetails(file_path=path, operation=operation),
+                    details=EventDetails(file_path=path, operation=operation, cwd=cwd),
                 ))
+        if not events and status == "failed":
+            return (source.event(
+                "tool_result", prompt, status=status, details=EventDetails(cwd=cwd),
+            ),)
         return tuple(events)

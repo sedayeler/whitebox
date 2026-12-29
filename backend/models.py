@@ -147,3 +147,4 @@ class InitialHistoryImport(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
     imported_sessions: Mapped[int]
+    scanned_through: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

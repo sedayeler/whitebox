@@ -6,14 +6,15 @@ from datetime import datetime
 from typing import Annotated
 
 from asyncpg import PostgresError
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, Response
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, computed_field
 from sqlalchemy import ColumnElement, Select, case, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from backend.models import Event, Project, Prompt, Session
+from backend.project_identity import identify_file
 from backend.providers.adapter import EventDetails, EventKind, PromptLink, Provider, ResultStatus, WorkState
 
 _MAX_ID = 2**63 - 1
@@ -57,6 +58,13 @@ class SessionEvent(BaseModel):
     call_ref: str | None
     result_status: ResultStatus | None
     details: EventDetails
+
+    @computed_field
+    @property
+    def file_identity(self) -> str | None:
+        if self.kind == "file_activity":
+            return identify_file(self.details.file_path, self.details.cwd)
+        return None
 
 
 async def _connection(request: Request, response: Response) -> AsyncIterator[AsyncConnection]:
@@ -183,8 +191,11 @@ async def _open_event_subscription(
     connection: Annotated[AsyncConnection, Depends(_connection, scope="function")],
     prompt_id: PromptFilter = None,
     after_id: Annotated[int | None, Query(ge=0, le=_MAX_ID)] = None,
+    last_event_id: Annotated[int | None, Header(alias="Last-Event-ID", ge=0, le=_MAX_ID)] = None,
 ) -> _EventSubscription:
     await _require_event_scope(connection, session_id, prompt_id)
+    if last_event_id is not None:
+        after_id = last_event_id
     if after_id is None:
         last_event = _scoped_events(select(func.max(Event.id)), session_id, prompt_id)
         after_id = (await connection.scalar(last_event)) or 0

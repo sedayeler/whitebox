@@ -14,8 +14,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from backend.ingestion import IngestionError, ingest_transcript, read_source_records
-from backend.models import InitialHistoryImport
-from backend.providers.adapter import NormalizedEvent, SessionReference
+from backend.models import IngestionCheckpoint, InitialHistoryImport, Session
+from backend.providers.adapter import NormalizedEvent, NormalizedSession, SessionReference
 from backend.providers.claude import ClaudeAdapter
 from backend.providers.codex import CodexAdapter
 from backend.providers.discovery import Transcript, discover_transcripts
@@ -31,18 +31,30 @@ class HistoryImportProgress(BaseModel):
     failed_files: int = 0
 
 
-def _recent_sessions(
-    transcript: Transcript, cutoff: datetime, now: datetime, stopping: Event
+def _scan_transcript(
+    transcript: Transcript,
+    cutoff: datetime,
+    now: datetime,
+    known: dict[SessionReference, dict[str, int]],
+    stopping: Event,
 ) -> frozenset[SessionReference]:
     adapter = CodexAdapter() if transcript.provider == "codex" else ClaudeAdapter()
     sessions = set()
+    seen = set()
+    last_position = -1
     for record in read_source_records(transcript):
         if stopping.is_set():
             return frozenset()
+        last_position = record.source.source_position
         for output in adapter.normalize(record):
-            if isinstance(output, NormalizedEvent) and output.occurred_at is not None:
+            if isinstance(output, NormalizedSession):
+                seen.add(output.session)
+            if output.session not in known and isinstance(output, NormalizedEvent) and output.occurred_at is not None:
                 if cutoff <= output.occurred_at <= now:
                     sessions.add(output.session)
+    for session in seen:
+        if session in known and last_position >= known[session].get(transcript.source_stream, 0):
+            sessions.add(session)
     return frozenset(sessions)
 
 
@@ -53,22 +65,29 @@ async def _import_history(
     batch_slot: Callable[[], AbstractAsyncContextManager[None]],
 ) -> None:
     try:
-        async with engine.connect() as connection:
-            completed = await connection.scalar(
-                select(InitialHistoryImport.imported_sessions).where(InitialHistoryImport.id == 1)
-            )
-        if completed is not None:
-            progress.eligible_sessions = progress.imported_sessions = completed
-            progress.status = "completed"
-            return
-
         now = datetime.now(UTC)
-        cutoff = now - timedelta(hours=72)
+        async with engine.connect() as connection:
+            previous = (await connection.execute(
+                select(InitialHistoryImport.scanned_through).where(InitialHistoryImport.id == 1)
+            )).one_or_none()
+            known: dict[SessionReference, dict[str, int]] = {}
+            if previous is not None:
+                rows = await connection.execute(
+                    select(Session.provider, Session.provider_session_id,
+                           IngestionCheckpoint.source_stream, IngestionCheckpoint.next_position)
+                    .outerjoin(IngestionCheckpoint, IngestionCheckpoint.session_id == Session.id)
+                )
+                for provider, session_id, stream, position in rows:
+                    checkpoints = known.setdefault(SessionReference(provider, session_id), {})
+                    if stream is not None:
+                        checkpoints[stream] = position
+        previous_boundary = previous.scanned_through if previous is not None else None
+        cutoff = previous_boundary if previous_boundary is not None else now - timedelta(hours=72)
         candidates = []
         eligible = set()
         for transcript in await asyncio.to_thread(discover_transcripts):
             try:
-                sessions = await asyncio.to_thread(_recent_sessions, transcript, cutoff, now, stopping)
+                sessions = await asyncio.to_thread(_scan_transcript, transcript, cutoff, now, known, stopping)
             except (IngestionError, OSError):
                 progress.failed_files += 1
                 continue
@@ -103,15 +122,19 @@ async def _import_history(
             progress.status = "failed"
             return
         async with engine.begin() as connection:
-            await connection.execute(
-                insert(InitialHistoryImport)
-                .values(id=1, imported_sessions=progress.imported_sessions)
-                .on_conflict_do_nothing()
+            statement = insert(InitialHistoryImport).values(
+                id=1, imported_sessions=progress.imported_sessions, scanned_through=now,
             )
+            await connection.execute(statement.on_conflict_do_update(
+                index_elements=[InitialHistoryImport.id],
+                set_={"scanned_through": statement.excluded.scanned_through},
+                where=(InitialHistoryImport.scanned_through.is_(None)
+                       | (InitialHistoryImport.scanned_through < statement.excluded.scanned_through)),
+            ))
         progress.status = "completed"
     except (OSError, PostgresError, SQLAlchemyError):
         progress.status = "failed"
-        _LOGGER.warning("İlk geçmiş aktarımı tamamlanamadı.")
+        _LOGGER.warning("Açılışta kayıt aktarımı tamamlanamadı.")
 
 
 @asynccontextmanager

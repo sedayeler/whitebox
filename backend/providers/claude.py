@@ -23,15 +23,17 @@ type _FileOperation = Literal["read", "create", "edit"]
 @dataclass(frozen=True, slots=True)
 class _Call:
     prompt: SourcePosition | None
+    source: SourcePosition
     tool: str | None
     path: str | None
+    cwd: str | None
 
 
 @dataclass(slots=True)
 class _Stream:
     session: SessionReference
     row_prompts: dict[str, SourcePosition | None] = field(default_factory=dict)
-    calls: dict[str, dict[str | None, _Call]] = field(default_factory=dict)
+    calls: dict[str, dict[str | None, _Call | None]] = field(default_factory=dict)
     session_emitted: bool = False
     first_prompt_seen: bool = False
 
@@ -90,6 +92,19 @@ def _file_operation(call: _Call, result: Mapping[str, object]) -> _FileOperation
     return None
 
 
+def _attempted_file_operation(call: _Call, result: Mapping[str, object]) -> _FileOperation | None:
+    if call.path is None:
+        return None
+    reported_path = result.get("filePath") or record_object(result.get("file")).get("filePath")
+    if reported_path is not None and reported_path != call.path:
+        return None
+    if call.tool == "Read":
+        return "read"
+    if call.tool == "Edit":
+        return "edit"
+    return None
+
+
 class ClaudeAdapter(ProviderAdapter):
     """Claude Code transkript kayıtlarını kaynak sırasıyla dönüştürür."""
 
@@ -132,7 +147,8 @@ class ClaudeAdapter(ProviderAdapter):
             source = EventSource(stream.session, record.source, record_timestamp(row.get("timestamp")))
 
             if row_type == "assistant":
-                records.extend(self._assistant_events(stream, source, row_uuid, prompt, blocks))
+                cwd = record_string(row.get("cwd"))
+                records.extend(self._assistant_events(stream, source, row_uuid, prompt, blocks, cwd))
             elif any(block.get("type") == "tool_result" for block in blocks):
                 events, prompt = self._tool_results(stream, source, row, blocks)
                 records.extend(events)
@@ -163,6 +179,7 @@ class ClaudeAdapter(ProviderAdapter):
         row_uuid: str | None,
         prompt: SourcePosition | None,
         blocks: list[Mapping[str, object]],
+        cwd: str | None,
     ) -> tuple[NormalizedEvent, ...]:
         events = []
         for index, block in enumerate(blocks):
@@ -181,7 +198,11 @@ class ClaudeAdapter(ProviderAdapter):
                         path = None
                         if tool in ("Read", "Edit", "Write"):
                             path = record_string(record_object(block.get("input")).get("file_path"))
-                        stream.calls.setdefault(call_id, {})[row_uuid] = _Call(prompt, tool, path)
+                        candidates = stream.calls.setdefault(call_id, {})
+                        candidates[row_uuid] = (
+                            _Call(prompt, block_source.position, tool, path, cwd)
+                            if row_uuid not in candidates else None
+                        )
                     events.append(block_source.event(
                         "tool_call", prompt, call_ref=call_id, details=EventDetails(tool_name=tool),
                     ))
@@ -197,8 +218,8 @@ class ClaudeAdapter(ProviderAdapter):
         events = []
         prompts = set()
         assistant_uuid = record_string(row.get("sourceToolAssistantUUID"))
-        result_details = record_object(row.get("toolUseResult"))
         result_count = sum(block.get("type") == "tool_result" for block in blocks)
+        result_details = record_object(row.get("toolUseResult")) if result_count == 1 else {}
         for index, block in enumerate(blocks):
             if block.get("type") != "tool_result":
                 continue
@@ -208,19 +229,25 @@ class ClaudeAdapter(ProviderAdapter):
             prompts.add(prompt)
             error = block.get("is_error")
             operation = None
-            if call is not None and error is not True and result_count == 1:
+            if call is not None:
                 operation = _file_operation(call, result_details)
             status: ResultStatus = "unknown"
             if error is True:
                 status = "failed"
             elif error is False or operation is not None:
                 status = "succeeded"
+            if operation is None and call is not None and isinstance(error, bool):
+                operation = _attempted_file_operation(call, result_details)
             block_source = replace(source, position=replace(source.position, source_item_index=index))
-            events.append(block_source.event("tool_result", prompt, call_ref=call_id, status=status))
+            call_source = call.source if call is not None else None
+            events.append(block_source.event(
+                "tool_result", prompt, call_ref=call_id, status=status,
+                details=EventDetails(call_source=call_source),
+            ))
             if call is not None and operation is not None:
                 events.append(block_source.event(
                     "file_activity", prompt, call_ref=call_id, status=status, index=1,
-                    details=EventDetails(file_path=call.path, operation=operation),
+                    details=EventDetails(file_path=call.path, operation=operation, cwd=call.cwd, call_source=call_source),
                 ))
         row_prompt = next(iter(prompts)) if len(prompts) == 1 else None
         return tuple(events), row_prompt
