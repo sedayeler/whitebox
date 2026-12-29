@@ -53,6 +53,26 @@ class NormalizedPrompt:
 
 
 @dataclass(frozen=True, slots=True)
+class FileChangeSummary:
+    lines_added: int
+    lines_removed: int
+    symbols: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class TerminalActivity:
+    kind: Literal["command", "test"]
+    test_runner: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionTiming:
+    started_at_ms: int
+    completed_at_ms: int
+    overlapping_sources: tuple[SourcePosition, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class EventDetails:
     text: str | None = None
     phase: Literal["commentary", "final_answer"] | None = None
@@ -63,6 +83,9 @@ class EventDetails:
     operation: Literal["read", "create", "edit", "delete"] | None = None
     state: WorkState | None = None
     call_source: SourcePosition | None = None
+    file_change: FileChangeSummary | None = None
+    terminal: TerminalActivity | None = None
+    execution: ExecutionTiming | None = None
 
 
 @dataclass(frozen=True, slots=True)

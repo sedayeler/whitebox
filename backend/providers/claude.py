@@ -15,7 +15,10 @@ from backend.providers.adapter import (
     SessionReference,
     SourcePosition,
     SourceRecord,
+    TerminalActivity,
 )
+from backend.providers.file_changes import claude_file_change
+from backend.providers.terminal import terminal_activity
 
 type _FileOperation = Literal["read", "create", "edit"]
 
@@ -27,6 +30,7 @@ class _Call:
     tool: str | None
     path: str | None
     cwd: str | None
+    terminal: TerminalActivity | None
 
 
 @dataclass(slots=True)
@@ -194,17 +198,19 @@ class ClaudeAdapter(ProviderAdapter):
                 case "tool_use":
                     call_id = record_string(block.get("id"))
                     tool = record_string(block.get("name"))
+                    inputs = record_object(block.get("input"))
+                    terminal = terminal_activity(inputs.get("command")) if tool in ("Bash", "PowerShell") else None
                     if call_id is not None:
                         path = None
                         if tool in ("Read", "Edit", "Write"):
-                            path = record_string(record_object(block.get("input")).get("file_path"))
+                            path = record_string(inputs.get("file_path"))
                         candidates = stream.calls.setdefault(call_id, {})
                         candidates[row_uuid] = (
-                            _Call(prompt, block_source.position, tool, path, cwd)
+                            _Call(prompt, block_source.position, tool, path, cwd, terminal)
                             if row_uuid not in candidates else None
                         )
                     events.append(block_source.event(
-                        "tool_call", prompt, call_ref=call_id, details=EventDetails(tool_name=tool),
+                        "tool_call", prompt, call_ref=call_id, details=EventDetails(tool_name=tool, terminal=terminal),
                     ))
         return tuple(events)
 
@@ -236,18 +242,29 @@ class ClaudeAdapter(ProviderAdapter):
                 status = "failed"
             elif error is False or operation is not None:
                 status = "succeeded"
+            terminal = call.terminal if call is not None else None
+            if terminal is not None and error is not True and (
+                result_details.get("backgroundTaskId") or result_details.get("interrupted") is True
+            ):
+                status = "unknown"
             if operation is None and call is not None and isinstance(error, bool):
                 operation = _attempted_file_operation(call, result_details)
             block_source = replace(source, position=replace(source.position, source_item_index=index))
             call_source = call.source if call is not None else None
             events.append(block_source.event(
                 "tool_result", prompt, call_ref=call_id, status=status,
-                details=EventDetails(call_source=call_source),
+                details=EventDetails(call_source=call_source, terminal=terminal),
             ))
             if call is not None and operation is not None:
+                summary = None
+                if status == "succeeded" and call.path is not None:
+                    summary = claude_file_change(call.path, operation, result_details)
                 events.append(block_source.event(
                     "file_activity", prompt, call_ref=call_id, status=status, index=1,
-                    details=EventDetails(file_path=call.path, operation=operation, cwd=call.cwd, call_source=call_source),
+                    details=EventDetails(
+                        file_path=call.path, operation=operation, cwd=call.cwd,
+                        call_source=call_source, file_change=summary,
+                    ),
                 ))
         row_prompt = next(iter(prompts)) if len(prompts) == 1 else None
         return tuple(events), row_prompt

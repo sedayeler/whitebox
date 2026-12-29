@@ -148,3 +148,23 @@ class InitialHistoryImport(Base):
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
     imported_sessions: Mapped[int]
     scanned_through: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class IDEPreference(Base):
+    __tablename__ = "ide_preference"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="ck_ide_preference_singleton"),
+        CheckConstraint("ide_id IS NOT NULL OR executable IS NULL", name="ck_ide_preference_executable"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    ide_id: Mapped[str | None] = mapped_column(Text)
+    executable: Mapped[str | None] = mapped_column(Text)
+
+
+class HistoryClear(Base):
+    __tablename__ = "history_clear"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    cleared_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    positions: Mapped[dict[str, dict[str, int]]] = mapped_column(JSONB)

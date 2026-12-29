@@ -6,13 +6,14 @@ from datetime import datetime
 from typing import Annotated
 
 from asyncpg import PostgresError
-from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, computed_field
 from sqlalchemy import ColumnElement, Select, case, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from backend.database import api_connection
 from backend.models import Event, Project, Prompt, Session
 from backend.project_identity import identify_file
 from backend.providers.adapter import EventDetails, EventKind, PromptLink, Provider, ResultStatus, WorkState
@@ -67,17 +68,7 @@ class SessionEvent(BaseModel):
         return None
 
 
-async def _connection(request: Request, response: Response) -> AsyncIterator[AsyncConnection]:
-    response.headers["Cache-Control"] = "no-store"
-    engine: AsyncEngine = request.app.state.database_engine
-    try:
-        async with engine.connect() as connection:
-            yield connection
-    except (OSError, PostgresError, SQLAlchemyError):
-        raise HTTPException(status_code=503, detail="Veritabanına bağlanılamadı.") from None
-
-
-DatabaseConnection = Annotated[AsyncConnection, Depends(_connection)]
+DatabaseConnection = Annotated[AsyncConnection, Depends(api_connection)]
 
 
 async def _require_session(connection: AsyncConnection, session_id: int) -> None:
@@ -188,7 +179,7 @@ class _EventSubscription:
 
 async def _open_event_subscription(
     session_id: SessionId,
-    connection: Annotated[AsyncConnection, Depends(_connection, scope="function")],
+    connection: Annotated[AsyncConnection, Depends(api_connection, scope="function")],
     prompt_id: PromptFilter = None,
     after_id: Annotated[int | None, Query(ge=0, le=_MAX_ID)] = None,
     last_event_id: Annotated[int | None, Header(alias="Last-Event-ID", ge=0, le=_MAX_ID)] = None,

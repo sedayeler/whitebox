@@ -12,7 +12,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import InterfaceError, OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from backend.models import Event, IngestionCheckpoint, Project, Prompt, Session
+from backend.models import Event, HistoryClear, IngestionCheckpoint, Project, Prompt, Session
 from backend.project_identity import ProjectIdentity, identify_project
 from backend.providers.adapter import (
     NormalizedEvent,
@@ -25,6 +25,7 @@ from backend.providers.adapter import (
     SourceRecord,
 )
 from backend.providers.claude import ClaudeAdapter
+from backend.providers._records import record_timestamp
 from backend.providers.codex import CodexAdapter
 from backend.providers.discovery import Transcript
 
@@ -35,6 +36,9 @@ class IngestionError(Exception):
 
 class IngestionUnavailable(IngestionError):
     """Yerel dosya veya bağlantı geçici olarak kullanılamadığında bildirilir."""
+
+
+HISTORY_WRITE_LOCK = 4_415_001
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,12 +95,24 @@ def read_source_records(transcript: Transcript) -> Generator[SourceRecord, None,
 
 
 class _TranscriptWriter:
-    def __init__(self, connection: AsyncConnection) -> None:
+    def __init__(self, connection: AsyncConnection, *, history_cleared: bool = False) -> None:
         self.connection = connection
+        self.history_cleared = history_cleared
         self.sessions: dict[SessionReference, int] = {}
         self.prompts: dict[tuple[int, SourcePosition], int] = {}
         self.prompts_processed = 0
         self.events_inserted = 0
+
+    async def _find_session_id(self, session: SessionReference) -> int | None:
+        return await self.connection.scalar(
+            select(Session.id).where(
+                Session.provider == session.provider,
+                Session.provider_session_id == session.provider_session_id,
+            )
+        )
+
+    async def has_session(self, session: SessionReference) -> bool:
+        return await self._find_session_id(session) is not None
 
     async def read_checkpoint(self, session: SessionReference, source_stream: str) -> int:
         position = await self.connection.scalar(
@@ -138,17 +154,13 @@ class _TranscriptWriter:
         parent_id = None
         parent = record.parent_session
         if parent is not None and parent != record.session and parent.provider == record.session.provider:
-            await self.connection.execute(
-                insert(Session)
-                .values(provider=parent.provider, provider_session_id=parent.provider_session_id)
-                .on_conflict_do_nothing(constraint="uq_sessions_source_id")
-            )
-            parent_id = (await self.connection.execute(
-                select(Session.id).where(
-                    Session.provider == parent.provider,
-                    Session.provider_session_id == parent.provider_session_id,
+            if not self.history_cleared:
+                await self.connection.execute(
+                    insert(Session)
+                    .values(provider=parent.provider, provider_session_id=parent.provider_session_id)
+                    .on_conflict_do_nothing(constraint="uq_sessions_source_id")
                 )
-            )).scalar_one()
+            parent_id = await self._find_session_id(parent)
 
         # Oturum satırı transaction boyunca prompt konumlarını eşzamanlı yazımlara karşı korur.
         statement = insert(Session).values(
@@ -216,6 +228,8 @@ class _TranscriptWriter:
                 if prompt_id is not None:
                     self.prompts[key] = prompt_id
             if prompt_id is None:
+                if self.history_cleared:
+                    return
                 raise IngestionError("Olayın bağlı olduğu prompt kaydı bulunamadı.")
         source = event.source
         result = await self.connection.execute(
@@ -259,27 +273,53 @@ async def ingest_transcript(
             batches = (limited,) if batch_size is None else batched(limited, batch_size)
             for batch in batches:
                 async with batch_slot(), engine.begin() as connection:
-                    writer = _TranscriptWriter(connection)
+                    await connection.execute(select(func.pg_advisory_xact_lock_shared(HISTORY_WRITE_LOCK)))
+                    clearance = (await connection.execute(
+                        select(HistoryClear.cleared_at,
+                               HistoryClear.positions[transcript.provider][source_stream].as_string().label("position"))
+                        .where(HistoryClear.id == 1)
+                    )).one_or_none()
+                    boundary = int(clearance.position) if clearance is not None and clearance.position is not None else None
+                    writer = _TranscriptWriter(connection, history_cleared=clearance is not None)
                     checkpoints: dict[SessionReference, int] = {}
                     for session, saved in metadata.items():
+                        if clearance is not None and not await writer.has_session(session):
+                            continue
                         await writer.write(saved)
                         checkpoints[session] = await writer.read_checkpoint(session, source_stream)
                     for record in batch:
                         records_read += 1
                         position = record.source.source_position
                         next_position = position + 1
+                        eligible = True
+                        if clearance is not None:
+                            if boundary is not None:
+                                eligible = position >= boundary
+                            else:
+                                timestamp = record_timestamp(record.payload.get("timestamp"))
+                                eligible = timestamp is not None and timestamp >= clearance.cleared_at
                         for output in adapter.normalize(record):
                             session = output.session
                             if selected_sessions is not None and session not in selected_sessions:
                                 continue
                             if isinstance(output, NormalizedSession):
                                 metadata[session] = output
+                            if not eligible:
+                                continue
                             if session not in checkpoints:
-                                if not isinstance(output, NormalizedSession):
+                                saved = metadata.get(session)
+                                if saved is None:
                                     raise IngestionError("Ortak kayıt için oturum bilgisi bulunamadı.")
-                                await writer.write(output)
+                                if clearance is not None:
+                                    if not isinstance(output, NormalizedPrompt) and not await writer.has_session(session):
+                                        continue
+                                elif not isinstance(output, NormalizedSession):
+                                    raise IngestionError("Ortak kayıt için oturum bilgisi bulunamadı.")
+                                await writer.write(saved)
                                 checkpoints[session] = await writer.read_checkpoint(session, source_stream)
-                            elif position >= checkpoints[session]:
+                                if isinstance(output, NormalizedSession):
+                                    continue
+                            if position >= checkpoints[session]:
                                 await writer.write(output)
                     for session, checkpoint in checkpoints.items():
                         if next_position > checkpoint:

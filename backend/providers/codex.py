@@ -1,5 +1,5 @@
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from backend.providers._records import EventSource
@@ -8,6 +8,7 @@ from backend.providers._records import record_string as _string
 from backend.providers._records import record_timestamp as _timestamp
 from backend.providers.adapter import (
     EventDetails,
+    ExecutionTiming,
     NormalizedEvent,
     NormalizedPrompt,
     NormalizedRecord,
@@ -19,6 +20,8 @@ from backend.providers.adapter import (
     SourcePosition,
     SourceRecord,
 )
+from backend.providers.file_changes import codex_file_change
+from backend.providers.terminal import terminal_activity
 
 _CALL_TYPES = frozenset({"function_call", "custom_tool_call"})
 _RESULT_TYPES = {
@@ -64,11 +67,28 @@ class _Stream:
     prompts: dict[str, SourcePosition | None] = field(default_factory=dict)
     turn_cwds: dict[str, str] = field(default_factory=dict)
     calls: dict[tuple[str, str], _Call | None] = field(default_factory=dict)
+    executions: dict[SourcePosition, dict[SourcePosition, tuple[int, int]]] = field(default_factory=dict)
 
     def implicit_prompt(self) -> SourcePosition | None:
         if len(self.active_turns) == 1:
             return self.prompts.get(next(iter(self.active_turns)))
         return None
+
+    def execution(
+        self, source: SourcePosition, prompt: SourcePosition | None, payload: Mapping[str, object]
+    ) -> ExecutionTiming | None:
+        start, end = payload.get("started_at_ms"), payload.get("completed_at_ms")
+        if type(start) is not int or type(end) is not int or not 0 < start <= end:
+            return None
+        overlaps = ()
+        if prompt is not None and start < end:
+            intervals = self.executions.setdefault(prompt, {})
+            overlaps = tuple(
+                position for position, (other_start, other_end) in intervals.items()
+                if position != source and start < other_end and other_start < end
+            )
+            intervals[source] = (start, end)
+        return ExecutionTiming(start, end, overlaps)
 
 
 class CodexAdapter(ProviderAdapter):
@@ -212,11 +232,15 @@ class CodexAdapter(ProviderAdapter):
                 return (source.event(
                     "assistant_message", prompt, details=EventDetails(text=text, phase=phase),
                 ),)
-            case "CommandExecution":
-                return self._command_result(source, prompt, item)
-            case "FileChange":
-                cwd = stream.turn_cwds.get(turn_id) if turn_id is not None else None
-                return self._file_changes(source, prompt, item, cwd)
+            case "CommandExecution" | "FileChange":
+                if item.get("type") == "CommandExecution":
+                    events = self._command_result(source, prompt, item)
+                else:
+                    cwd = stream.turn_cwds.get(turn_id) if turn_id is not None else None
+                    events = self._file_changes(source, prompt, item, cwd)
+                if events and (timing := stream.execution(source.position, prompt, payload)) is not None:
+                    return tuple(replace(event, details=replace(event.details, execution=timing)) for event in events)
+                return events
             case "McpToolCall":
                 status = _status(item.get("status"))
                 error = _object(item.get("result")).get("isError")
@@ -247,14 +271,16 @@ class CodexAdapter(ProviderAdapter):
         value = item.get("exit_code")
         exit_code = value if type(value) is int else None
         cwd = _string(item.get("cwd"))
-        status = _status(item.get("status"))
+        recorded_status = item.get("status")
+        status = _status(recorded_status)
         if exit_code is not None:
             if exit_code != 0:
                 status = "failed"
-            elif status == "unknown":
+            elif recorded_status is None:
                 status = "succeeded"
         events = [source.event(
-            "tool_result", prompt, status=status, details=EventDetails(cwd=cwd, exit_code=exit_code),
+            "tool_result", prompt, status=status,
+            details=EventDetails(cwd=cwd, exit_code=exit_code, terminal=terminal_activity(item.get("command"))),
         )]
         parsed_commands = item.get("parsed_cmd")
         if isinstance(parsed_commands, list):
@@ -278,9 +304,10 @@ class CodexAdapter(ProviderAdapter):
             change_type = _string(_object(value).get("type"))
             operation = _FILE_OPERATIONS.get(change_type) if change_type is not None else None
             if path and operation is not None:
+                summary = codex_file_change(path, operation, value) if status == "succeeded" else None
                 events.append(source.event(
                     "file_activity", prompt, status=status, index=index,
-                    details=EventDetails(file_path=path, operation=operation, cwd=cwd),
+                    details=EventDetails(file_path=path, operation=operation, cwd=cwd, file_change=summary),
                 ))
         if not events and status == "failed":
             return (source.event(
